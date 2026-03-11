@@ -1,0 +1,106 @@
+version: "3.9"
+# Shared network — all containers communicate by service name
+networks:
+  monitoring-net:
+    driver: bridge
+
+# Volumes — persist Loki data & Grafana state across restarts
+
+volumes:
+  loki-data: {}
+  grafana-data: {}
+  # logs/ is bind-mounted (not a named volume) so both api and fluent-bit
+  # read and write the same host directory.
+
+services:
+
+  # 1. FastAPI — sample multi-service API with LoggingMiddleware
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: api
+    env_file: .env
+    environment:
+      SERVICE_NAME: api-gateway
+      SLOW_RESPONSE_THRESHOLD_MS: 2000
+      LOG_DIR: /app/logs
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./logs:/app/logs # shared with fluent-bit
+    networks:
+      - monitoring-net
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 20s
+      retries: 5
+    restart: unless-stopped
+  # 2. FluentBit — tails /logs/*.log and ships to Loki
+  fluent-bit:
+    image: fluent/fluent-bit:3.0
+    container_name: fluent-bit
+    volumes:
+      - ./fluent-bit/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - ./fluent-bit/parsers.conf:/fluent-bit/etc/parsers.conf:ro
+      - ./logs:/logs:ro # read-only: only api writes, fluent-bit reads
+    networks:
+      - monitoring-net
+    depends_on:
+      loki:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+  # 3. Loki — label-based log aggregation (no full-text indexing)
+  loki:
+    image: grafana/loki:2.9.3
+    container_name: loki
+    command: -config.file=/etc/loki/loki-config.yaml
+    volumes:
+      - ./loki/loki-config.yaml:/etc/loki/loki-config.yaml:ro
+      - loki-data:/loki
+    ports:
+      - "3100:3100"
+    networks:
+      - monitoring-net
+    healthcheck:
+      test: [ "CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3100/ready" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: unless-stopped
+  # 4. Grafana — dashboards, alerting, UI
+  grafana:
+    image: grafana/grafana:10.4.2
+    container_name: grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_PATHS_PROVISIONING: /etc/grafana/provisioning
+      # Unified alerting must be enabled (default in 10.x, but being explicit)
+      GF_ALERTING_ENABLED: "false"
+      GF_UNIFIED_ALERTING_ENABLED: "true"
+      # Allow embedding in iframes (optional, for demos)
+      GF_SECURITY_ALLOW_EMBEDDING: "true"
+    ports:
+      - "3000:3000"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+    networks:
+      - monitoring-net
+    depends_on:
+      loki:
+        condition: service_healthy
+    healthcheck:
+      test: [ "CMD", "wget", "--quiet", "--tries=1", "--spider", "http://localhost:3000/api/health" ]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      retries: 10
+    restart: unless-stopped

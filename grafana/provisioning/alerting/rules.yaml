@@ -1,0 +1,110 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: API Error Rate Alerts
+    folder: API Monitoring
+    interval: 1m
+    rules:
+      - uid: high-error-rate-alert
+        title: HighErrorRate
+        condition: C
+        data:
+          # Query A: Count of failed requests in last 5 minutes
+          - refId: A
+            queryType: range
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "{{ ds_uid }}"
+            model:
+              expr: 'sum(count_over_time({job="api-logs"} | json | failed="true" [5m]))'
+              instant: true
+              legendFormat: failed_count
+              refId: A
+
+          # Query B: Total requests in last 5 minutes
+          - refId: B
+            queryType: range
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "{{ ds_uid }}"
+            model:
+              expr: 'sum(count_over_time({job="api-logs"} | json | endpoint != "/health" [5m]))'
+              instant: true
+              legendFormat: total_count
+              refId: B
+
+          # Reduce A — get scalar value
+          - refId: reducedA
+            queryType: ""
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "-100"
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [A] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: "-100" }
+              expression: A
+              reducer: last
+              type: reduce
+              refId: reducedA
+
+          # Reduce B — get scalar value
+          - refId: reducedB
+            queryType: ""
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "-100"
+            model:
+              conditions:
+                - evaluator: { params: [], type: gt }
+                  operator: { type: and }
+                  query: { params: [B] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: "-100" }
+              expression: B
+              reducer: last
+              type: reduce
+              refId: reducedB
+
+          # C = (A / B) * 100 — error rate percent, fire if > 5
+          - refId: C
+            queryType: ""
+            relativeTimeRange:
+              from: 300
+              to: 0
+            datasourceUid: "-100"
+            model:
+              conditions:
+                - evaluator: { params: [5], type: gt }
+                  operator: { type: and }
+                  query: { params: [C] }
+                  reducer: { params: [], type: last }
+                  type: query
+              datasource: { type: __expr__, uid: "-100" }
+              expression: "$reducedA / $reducedB * 100"
+              type: math
+              refId: C
+
+        noDataState: NoData
+        execErrState: Error
+        for: 2m
+        annotations:
+          summary: "API error rate is above 5%"
+          description: "The error rate has exceeded 5% for more than 2 minutes. Investigate failed requests in the Grafana Log Explorer panel — filter by status_code=5xx."
+          runbook_url: "http://localhost:3000/d/api-monitoring-v1"
+        labels:
+          severity: critical
+          team: api-ops
+        isPaused: false
+        notificationSettings:
+          receiver: api-ops-team
